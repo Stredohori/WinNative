@@ -282,12 +282,12 @@ android {
         }
         ludashi {
             dimension "branding"
-            applicationId "com.ludashi.benchmark"
+            applicationId "com.tencent.lolm"
             versionCode brandedVersionCode
         }
         pubg {
             dimension "branding"
-            applicationId "com.tencent.lolm"
+            applicationId "com.tencent.ig"
             versionCode brandedVersionCode
         }
         antutu {
