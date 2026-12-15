@@ -87,7 +87,6 @@ struct FgPresenter {
 
     VkCommandPool command_pool;
     FgFrame frames[FG_FRAMES_IN_FLIGHT];
-    VkFence flush_fence;
     uint32_t frame_index;
 
     FgTarget targets[FG_MAX_TARGETS];
@@ -135,6 +134,10 @@ struct FgPresenter {
     uint64_t log_real;
     uint64_t log_generated;
     uint64_t acquire_misses;
+    // Present-queue model (see fg_record_and_present): when the last presented image would be
+    // shown, and the generated frames left out to drain the queue.
+    uint64_t queue_end_ns;
+    uint64_t trimmed;
 };
 
 static void fg_reset_swapchain(FgPresenter* fg);
@@ -541,9 +544,6 @@ static bool fg_create_frames(FgPresenter* fg) {
     cpi.queueFamilyIndex = fg->queue_family;
     if (vkCreateCommandPool(fg->device, &cpi, NULL, &fg->command_pool) != VK_SUCCESS) return false;
 
-    VkFenceCreateInfo ffi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (vkCreateFence(fg->device, &ffi, NULL, &fg->flush_fence) != VK_SUCCESS) return false;
-
     for (uint32_t i = 0; i < FG_FRAMES_IN_FLIGHT; i++) {
         FgFrame* f = &fg->frames[i];
 
@@ -737,7 +737,7 @@ static bool fg_engine_acquire(FgPresenter* fg) {
         if (fg->dis) return true;
         fg->dis = vkr_dis_create(fg->device, fg->physical_device);
         if (!fg->dis) {
-            FG_LOGW("OpenFlow optical flow is unavailable on this device");
+            FG_LOGW("WFG optical flow is unavailable on this device");
             return false;
         }
         return true;
@@ -756,7 +756,7 @@ static bool fg_engine_ready(const FgPresenter* fg) {
 }
 
 static const char* fg_engine_name(uint32_t engine) {
-    return engine == FG_ENGINE_DIS ? "OpenFlow" : "LSFG";
+    return engine == FG_ENGINE_DIS ? "WFG" : "LSFG";
 }
 
 static void fg_apply_config(FgPresenter* fg) {
@@ -808,28 +808,10 @@ static void fg_renew_semaphore(FgPresenter* fg, VkSemaphore* handle) {
     *handle = fresh;
 }
 
-// VkrDisFlushFn: DIS needs this frame's pixels on the CPU mid-frame for the hardware motion
-// estimator. Everything recorded so far - the source blit and DIS's copies - touches no
-// swapchain image and waits on no semaphore, so it goes out on its own; the same buffer is then
-// begun again for the rest of the frame, which keeps every semaphore on the final submit.
-static VkCommandBuffer fg_dis_flush(void* user, VkCommandBuffer cmd) {
-    FgPresenter* fg = (FgPresenter*)user;
-    vkEndCommandBuffer(cmd);
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    vkResetFences(fg->device, 1, &fg->flush_fence);
-    if (vkQueueSubmit(fg->queue, 1, &si, fg->flush_fence) == VK_SUCCESS) {
-        vkWaitForFences(fg->device, 1, &fg->flush_fence, VK_TRUE, UINT64_MAX);
-    } else {
-        FG_LOGW("OpenFlow mid-frame submit failed");
-        vkDeviceWaitIdle(fg->device);
-    }
-    vkResetCommandBuffer(cmd, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &bi);
-    return cmd;
+static uint64_t fg_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
 static void fg_record_and_present(FgPresenter* fg, FgImport* source, AImage* image) {
@@ -850,12 +832,31 @@ static void fg_record_and_present(FgPresenter* fg, FgImport* source, AImage* ima
     }
 
     uint32_t image_index = 0;
+    const uint64_t acquire_begin_ns = fg_now_ns();
     VkResult acq = vkAcquireNextImageKHR(fg->device, fg->swapchain, UINT64_MAX, f->acquire,
                                          VK_NULL_HANDLE, &image_index);
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
         AImage_delete(image);
         if (acq == VK_ERROR_OUT_OF_DATE_KHR) fg_reset_swapchain(fg);
         return;
+    }
+
+    // Keep the present queue short (see vk_renderer.c): FIFO shows one image per refresh and
+    // only the swapchain size bounds the queue, so output even slightly faster than the display
+    // fills it and every frame reaches the screen up to ~80 ms late. While more than two images
+    // wait beyond the next refresh, one generated frame per pair is left out until it drains.
+    const uint64_t period_ns = fg->refresh_rate > 1.0f ? (uint64_t)(1.0e9f / fg->refresh_rate) : 0;
+    if (period_ns > 0) {
+        const uint64_t now_ns = fg_now_ns();
+        if (now_ns - acquire_begin_ns > period_ns / 2 && fg->queue_end_ns < now_ns + 2 * period_ns) {
+            fg->queue_end_ns = now_ns + 2 * period_ns;
+        }
+        const uint64_t ahead = fg->queue_end_ns > now_ns + period_ns
+            ? (fg->queue_end_ns - now_ns - period_ns) / period_ns : 0;
+        if (ahead > 2 && planned > 0) {
+            planned--;
+            fg->trimmed++;
+        }
     }
 
     uint64_t gen_timeout = FG_ACQUIRE_TIMEOUT_MAX_NS;
@@ -907,8 +908,8 @@ static void fg_record_and_present(FgPresenter* fg, FgImport* source, AImage* ima
                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
 
     if (fg->active_engine == FG_ENGINE_DIS) {
-        vkr_dis_process_ex(fg->dis, f->cmd, composite->image, fg->extent.width,
-                           fg->extent.height, gen_count, fg_dis_flush, fg);
+        vkr_dis_process(fg->dis, f->cmd, composite->image, fg->extent.width,
+                        fg->extent.height, gen_count);
     } else if (fg->lsfg) {
         vkr_lsfg_process(fg->lsfg, f->cmd, composite->image, fg->extent.width, fg->extent.height,
                          gen_count);
@@ -917,17 +918,18 @@ static void fg_record_and_present(FgPresenter* fg, FgImport* source, AImage* ima
     for (uint32_t g = 0; g < gen_count; g++) {
         FgTarget* generated = &fg->targets[FG_FRAMES_IN_FLIGHT + g];
         if (fg->active_engine == FG_ENGINE_DIS) {
-            vkr_dis_generate_into(fg->dis, f->cmd, g, FG_FRAMES_IN_FLIGHT + g, generated->image,
-                                  generated->view, fg->extent.width, fg->extent.height,
+            // DIS blits its interpolated frame into whatever target it is given, so it goes
+            // straight into the swapchain image, without a generated target and second blit.
+            vkr_dis_generate_into(fg->dis, f->cmd, g, gen_index[g], fg->swapchain_images[gen_index[g]],
+                                  VK_NULL_HANDLE, fg->extent.width, fg->extent.height,
                                   VK_NULL_HANDLE);
-            fg_barrier(f->cmd, generated->image, VK_IMAGE_LAYOUT_GENERAL,
-                       VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                       VK_ACCESS_TRANSFER_READ_BIT);
-        } else {
-            vkr_lsfg_generate_into(fg->lsfg, f->cmd, g, FG_FRAMES_IN_FLIGHT + g, generated->image,
-                                   generated->view, fg->extent.width, fg->extent.height);
+            fg_barrier(f->cmd, fg->swapchain_images[gen_index[g]], VK_IMAGE_LAYOUT_GENERAL,
+                       VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+            continue;
         }
+        vkr_lsfg_generate_into(fg->lsfg, f->cmd, g, FG_FRAMES_IN_FLIGHT + g, generated->image,
+                               generated->view, fg->extent.width, fg->extent.height);
         fg_barrier(f->cmd, fg->swapchain_images[gen_index[g]], VK_IMAGE_LAYOUT_UNDEFINED,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -1010,6 +1012,15 @@ static void fg_record_and_present(FgPresenter* fg, FgImport* source, AImage* ima
     VkResult pr = vkQueuePresentKHR(fg->queue, &pi);
     if (pr == VK_ERROR_OUT_OF_DATE_KHR) out_of_date = true;
 
+    // The queue model: each image presented leaves the queue one refresh after the one before.
+    if (period_ns > 0) {
+        const uint64_t now_ns = fg_now_ns();
+        for (uint32_t i = 0; i < gen_count + 1; i++) {
+            const uint64_t next = fg->queue_end_ns + period_ns;
+            fg->queue_end_ns = next > now_ns + period_ns ? next : now_ns + period_ns;
+        }
+    }
+
     fg->real_frames++;
     fg->generated_frames += gen_count;
     if ((fg->real_frames % FG_TELEMETRY_FRAMES) == 0) {
@@ -1017,12 +1028,13 @@ static void fg_record_and_present(FgPresenter* fg, FgImport* source, AImage* ima
         const uint64_t d_gen = fg->generated_frames - fg->log_generated;
         fg->log_real = fg->real_frames;
         fg->log_generated = fg->generated_frames;
-        FG_LOGI("framegen[%s] real=%llu made=%llu ratio=%.2f planned=%u got=%u images=%u div=%u misses=%llu",
+        FG_LOGI("framegen[%s] real=%llu made=%llu ratio=%.2f planned=%u got=%u images=%u div=%u "
+                "misses=%llu trimmed=%llu",
                 fg_engine_name(fg->active_engine),
                 (unsigned long long)fg->real_frames, (unsigned long long)fg->generated_frames,
                 d_real ? (double)(d_real + d_gen) / (double)d_real : 0.0, planned, gen_count,
                 fg->swapchain_image_count, fg->source_divisor,
-                (unsigned long long)fg->acquire_misses);
+                (unsigned long long)fg->acquire_misses, (unsigned long long)fg->trimmed);
     }
 
     fg->frame_index = (fg->frame_index + 1) % FG_FRAMES_IN_FLIGHT;
@@ -1357,7 +1369,6 @@ void fg_destroy(FgPresenter* fg) {
             vkDestroySemaphore(fg->device, fg->retired[i], NULL);
         }
         fg->retired_count = 0;
-        if (fg->flush_fence) vkDestroyFence(fg->device, fg->flush_fence, NULL);
         if (fg->command_pool) vkDestroyCommandPool(fg->device, fg->command_pool, NULL);
         vkDestroyDevice(fg->device, NULL);
     }

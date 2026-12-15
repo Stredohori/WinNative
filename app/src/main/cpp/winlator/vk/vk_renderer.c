@@ -1901,6 +1901,9 @@ static void destroy_lsfg(VkRenderer* r) {
     r->framegen_real_frames = 0;
     r->framegen_made_frames = 0;
     r->framegen_draw_ns = 0;
+    r->framegen_queue_end_ns = 0;
+    r->framegen_trimmed = 0;
+    r->framegen_same_source = 0;
     r->framegen_gap_ns = 0;
     r->framegen_last_end_ns = 0;
     r->framegen_timed_frames = 0;
@@ -1924,49 +1927,15 @@ static void destroy_dis(VkRenderer* r) {
     if (!r->dis) return;
     vkr_dis_destroy(r->dis);
     r->dis = NULL;
-    if (r->dis_flush_fence) {
-        vkDestroyFence(r->device, r->dis_flush_fence, NULL);
-        r->dis_flush_fence = VK_NULL_HANDLE;
-    }
     r->framegen_real_frames = 0;
     r->framegen_made_frames = 0;
     r->framegen_draw_ns = 0;
+    r->framegen_queue_end_ns = 0;
+    r->framegen_trimmed = 0;
+    r->framegen_same_source = 0;
     r->framegen_gap_ns = 0;
     r->framegen_last_end_ns = 0;
     r->framegen_timed_frames = 0;
-}
-
-// VkrDisFlushFn: DIS needs this frame's pixels on the CPU mid-frame for the hardware motion
-// estimator. What has been recorded by then is the scene pass into the composite target and
-// DIS's own copies - no swapchain image, no semaphore - so it is submitted on its own and the
-// same buffer is begun again; acquire waits and present signals all stay on the frame's submit.
-static VkCommandBuffer dis_flush_frame(void* user, VkCommandBuffer cmd) {
-    VkRenderer* r = (VkRenderer*)user;
-    if (!r->dis_flush_fence) {
-        VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        if (vkCreateFence(r->device, &fci, NULL, &r->dis_flush_fence) != VK_SUCCESS) {
-            r->dis_flush_fence = VK_NULL_HANDLE;
-        }
-    }
-    vkEndCommandBuffer(cmd);
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    if (r->dis_flush_fence) vkResetFences(r->device, 1, &r->dis_flush_fence);
-    pthread_mutex_lock(&r->queue_mutex);
-    VkResult sr = vkQueueSubmit(r->graphics_queue, 1, &si, r->dis_flush_fence);
-    if (sr != VK_SUCCESS || !r->dis_flush_fence) vkQueueWaitIdle(r->graphics_queue);
-    pthread_mutex_unlock(&r->queue_mutex);
-    if (sr == VK_SUCCESS && r->dis_flush_fence) {
-        vkWaitForFences(r->device, 1, &r->dis_flush_fence, VK_TRUE, UINT64_MAX);
-    } else if (sr != VK_SUCCESS) {
-        VK_LOGW("OpenFlow mid-frame submit -> %d", (int)sr);
-    }
-    vkResetCommandBuffer(cmd, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &bi);
-    return cmd;
 }
 
 static void create_dis(VkRenderer* r) {
@@ -1974,7 +1943,7 @@ static void create_dis(VkRenderer* r) {
 
     r->dis = vkr_dis_create(r->device, r->physical_device);
     if (!r->dis) {
-        VK_LOGW("OpenFlow shaders unavailable; frame generation stays off");
+        VK_LOGW("WFG shaders unavailable; frame generation stays off");
         return;
     }
     vkr_dis_configure(r->dis, r->dis_scale ? r->dis_scale : 180u, r->dis_target_fps,
@@ -2746,8 +2715,10 @@ static bool record_and_submit_frame(VkRenderer* r) {
     VkCompositeTarget* composite = via_composite ? &r->composite[r->frame_index] : NULL;
 
     uint32_t image_index = 0;
+    const uint64_t acquire_begin_ns = vkr_monotonic_ns();
     VkResult acq = vkAcquireNextImageKHR(r->device, r->swapchain, UINT64_MAX,
                                          f->image_available, VK_NULL_HANDLE, &image_index);
+    const uint64_t real_acquire_wait_ns = vkr_monotonic_ns() - acquire_begin_ns;
     bool recreate_after_present = false;
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
         r->surface_ready = false;
@@ -2775,6 +2746,42 @@ static bool record_and_submit_frame(VkRenderer* r) {
         }
         if (gen_acquire_timeout > VK_FRAMEGEN_ACQUIRE_TIMEOUT_MAX_NS) {
             gen_acquire_timeout = VK_FRAMEGEN_ACQUIRE_TIMEOUT_MAX_NS;
+        }
+    }
+
+    // Keep the present queue short. FIFO shows one image per refresh and nothing else bounds
+    // the queue but the swapchain's dozen images, so a game even slightly faster than the
+    // output cadence (60.5 fps doubled on 120 Hz), a draw without a new game frame, or a burst
+    // after a stall fills it, and from then on every frame - the game's own included - reaches
+    // the display up to ~80 ms late: input lag that a game held exactly at 30 fps never shows.
+    // A draw without a new game frame generates nothing (there is no new motion to show), and
+    // while more than two images wait beyond the next refresh one generated frame per pair is
+    // left out until the queue drains - one at a time, so the motion cadence stays even.
+    const uint64_t source_frames = __atomic_load_n(&r->framegen_source_frames, __ATOMIC_RELAXED);
+    const bool new_source_frame = source_frames != r->framegen_seen_source;
+    r->framegen_seen_source = source_frames;
+    const uint64_t refresh_period_ns =
+        r->framegen_refresh_rate > 1.0f ? (uint64_t)(1.0e9f / r->framegen_refresh_rate) : 0;
+    if (framegen_planned > 0 && !new_source_frame) {
+        framegen_planned = 0;
+        r->framegen_same_source++;
+    }
+    if (refresh_period_ns > 0) {
+        const uint64_t now_ns = vkr_monotonic_ns();
+        // A real acquire that blocked means the queue is at least that full, whatever the model.
+        if (real_acquire_wait_ns > refresh_period_ns / 2 &&
+            r->framegen_queue_end_ns < now_ns + 2 * refresh_period_ns) {
+            r->framegen_queue_end_ns = now_ns + 2 * refresh_period_ns;
+        }
+        const uint64_t ahead = r->framegen_queue_end_ns > now_ns + refresh_period_ns
+            ? (r->framegen_queue_end_ns - now_ns - refresh_period_ns) / refresh_period_ns : 0;
+        if (framegen_planned > 0) {
+            r->framegen_ahead_sum += ahead;
+            r->framegen_ahead_n++;
+            if (ahead > 2) {
+                framegen_planned--;
+                r->framegen_trimmed++;
+            }
         }
     }
 
@@ -2922,9 +2929,8 @@ static bool record_and_submit_frame(VkRenderer* r) {
     if (composite) {
         if ((use_dis || r->lsfg) && framegen_capacity > 0) {
             if (use_dis) {
-                vkr_dis_process_ex(r->dis, f->cmd, composite->image,
-                                   composite->width, composite->height, gen_count,
-                                   dis_flush_frame, r);
+                vkr_dis_process(r->dis, f->cmd, composite->image,
+                                composite->width, composite->height, gen_count);
             } else {
                 vkr_lsfg_process(r->lsfg, f->cmd, composite->image,
                                  r->swapchain_extent.width, r->swapchain_extent.height, gen_count);
@@ -2951,19 +2957,27 @@ static bool record_and_submit_frame(VkRenderer* r) {
                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                       VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                       VK_ACCESS_SHADER_WRITE_BIT, 0);
+                } else if (use_dis) {
+                    // DIS scales its interpolated content rect into whatever target it is given
+                    // and fills the strips around it from the composite, so it goes straight
+                    // into the swapchain image: no composite target and second full-frame blit.
+                    vkr_dis_generate_into(r->dis, f->cmd, g, idx,
+                                          r->swapchain_images[idx], VK_NULL_HANDLE,
+                                          r->swapchain_extent.width,
+                                          r->swapchain_extent.height,
+                                          composite->image);
+                    vkr_image_barrier(f->cmd, r->swapchain_images[idx],
+                                      VK_IMAGE_LAYOUT_GENERAL,
+                                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                      VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                      VK_ACCESS_TRANSFER_WRITE_BIT, 0);
                 } else {
                     VkCompositeTarget* gt = &r->composite[VK_FRAMES_IN_FLIGHT + g];
-                    if (use_dis) {
-                        vkr_dis_generate_into(r->dis, f->cmd, g, VK_FRAMES_IN_FLIGHT + g,
-                                              gt->image, gt->view,
-                                              gt->width, gt->height,
-                                              composite->image);
-                    } else {
-                        vkr_lsfg_generate_into(r->lsfg, f->cmd, g, VK_FRAMES_IN_FLIGHT + g,
-                                               gt->image, gt->view,
-                                               r->swapchain_extent.width,
-                                               r->swapchain_extent.height);
-                    }
+                    vkr_lsfg_generate_into(r->lsfg, f->cmd, g, VK_FRAMES_IN_FLIGHT + g,
+                                           gt->image, gt->view,
+                                           r->swapchain_extent.width,
+                                           r->swapchain_extent.height);
                     blit_composite_to_swapchain(r, f->cmd, gt, r->swapchain_images[idx]);
                 }
             }
@@ -2981,7 +2995,8 @@ static bool record_and_submit_frame(VkRenderer* r) {
                 r->framegen_gap_ns = 0;
                 r->framegen_timed_frames = 0;
                 VK_LOGI("framegen delivered real=%llu made=%llu ratio=%.2f planned=%u got=%u "
-                        "misses=%llu timeout=%.1fms images=%u capacity=%u draw=%.2fms gap=%.2fms",
+                        "misses=%llu timeout=%.1fms images=%u capacity=%u draw=%.2fms gap=%.2fms "
+                        "queue=%.2f trimmed=%llu same=%llu",
                         (unsigned long long)r->framegen_real_frames,
                         (unsigned long long)r->framegen_made_frames,
                         d_real ? (double)d_made / (double)d_real : 0.0,
@@ -2989,7 +3004,13 @@ static bool record_and_submit_frame(VkRenderer* r) {
                         (unsigned long long)r->framegen_acquire_misses,
                         (double)gen_acquire_timeout / 1000000.0,
                         r->swapchain_image_count, framegen_capacity,
-                        draw_ms, gap_ms);
+                        draw_ms, gap_ms,
+                        r->framegen_ahead_n ? (double)r->framegen_ahead_sum /
+                                                  (double)r->framegen_ahead_n : 0.0,
+                        (unsigned long long)r->framegen_trimmed,
+                        (unsigned long long)r->framegen_same_source);
+                r->framegen_ahead_sum = 0;
+                r->framegen_ahead_n = 0;
             }
         }
 
@@ -3156,6 +3177,7 @@ static bool record_and_submit_frame(VkRenderer* r) {
     pi.pImageIndices = &image_index;
 
     bool gen_present_out_of_date = false;
+    uint32_t presented_now = 0;
     pthread_mutex_lock(&r->queue_mutex);
     for (uint32_t g = 0; g < gen_count; g++) {
         VkPresentInfoKHR gpi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -3173,11 +3195,22 @@ static bool record_and_submit_frame(VkRenderer* r) {
             }
         } else {
             __atomic_fetch_add(&r->presented_frames, 1, __ATOMIC_RELAXED);
+            presented_now++;
         }
     }
     VkResult pr = vkQueuePresentKHR(r->graphics_queue, &pi);
     if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
         __atomic_fetch_add(&r->presented_frames, 1, __ATOMIC_RELAXED);
+        presented_now++;
+    }
+    // The queue model: each image presented leaves the queue one refresh after the one before.
+    if (refresh_period_ns > 0) {
+        const uint64_t now_ns = vkr_monotonic_ns();
+        for (uint32_t i = 0; i < presented_now; i++) {
+            const uint64_t next = r->framegen_queue_end_ns + refresh_period_ns;
+            r->framegen_queue_end_ns = next > now_ns + refresh_period_ns ? next
+                                                                          : now_ns + refresh_period_ns;
+        }
     }
     // Present the mirror separately so its result doesn't disturb the display recreate logic below.
     if (rec_this_frame) {
@@ -3979,7 +4012,7 @@ JNIEXPORT void JNICALL JNI_FN(nativeSetDisFrameGenerationEnabled)(JNIEnv* env, j
     }
     framegen_rebuild_swapchain(r);
     pthread_mutex_unlock(&r->render_mutex);
-    VK_LOGI("OpenFlow frame generation composite path %s (supported=%d)",
+    VK_LOGI("WFG frame generation composite path %s (supported=%d)",
             want ? "enabled" : "disabled", (int)r->framegen_supported);
 }
 

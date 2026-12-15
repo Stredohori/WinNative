@@ -54,7 +54,9 @@ import com.winlator.cmod.feature.leaderboard.SessionRecordingController;
 import com.winlator.cmod.feature.stores.steam.enums.Marker;
 import com.winlator.cmod.feature.stores.steam.utils.MarkerUtils;
 import com.winlator.cmod.feature.stores.steam.utils.PrefManager;
+import com.winlator.cmod.feature.stores.steam.utils.SteamLaunchOptions;
 import com.winlator.cmod.feature.stores.steam.utils.SteamUtils;
+import com.winlator.cmod.feature.stores.steam.workshop.WorkshopModsGenerator;
 
 import androidx.preference.PreferenceManager;
 import com.winlator.cmod.R;
@@ -337,6 +339,7 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
     private volatile boolean backgroundSessionEnabled = false;
     private int wnSteamLaunchOption = -1;
     private String wnSteamUserArgs = "";
+    private String wnSteamFallbackArgs = "";
     private boolean firstTimeBoot = false;
     private SharedPreferences preferences;
     private boolean isMouseDisabled = false;
@@ -523,7 +526,7 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
     private Thread waylandRendererThread;
     /* The process behind the window the compositor is showing, from the compositor itself. */
     private volatile int waylandGamePid;
-    private static final int[] DIS_FLOW_MIN_SIDES = {180, 252, 360};
+    private static final int[] DIS_FLOW_MIN_SIDES = {180, 252};
     private static final int DIS_FRAME_GEN_SCALE_DEFAULT = 180;
 
     private int disFrameGenScale = DIS_FRAME_GEN_SCALE_DEFAULT;
@@ -3097,19 +3100,6 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
         return "common".equalsIgnoreCase(normalized) || "steamapps".equalsIgnoreCase(normalized);
     }
 
-    private String normalizeRelativeExeCandidate(String value) {
-        if (value == null) return "";
-
-        String normalized = value.trim().replace('\\', '/');
-        while (normalized.startsWith("/")) {
-            normalized = normalized.substring(1);
-        }
-        if (normalized.matches("^[A-Za-z]:/.*")) {
-            normalized = normalized.substring(3);
-        }
-        return normalized;
-    }
-
     private File resolveImmediateChildCaseInsensitive(File parent, String childName) {
         if (parent == null || childName == null || childName.isEmpty() || !parent.isDirectory()) {
             return null;
@@ -3154,7 +3144,7 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
         String installedExe = SteamBridge.getInstalledExe(appId);
 
         for (String candidate : new String[]{shortcutLaunchExe, containerLaunchExe, installedExe}) {
-            String normalized = normalizeRelativeExeCandidate(candidate);
+            String normalized = SteamUtils.normalizeRelativeExe(candidate);
             if (!normalized.isEmpty()) {
                 relativeExeCandidates.add(normalized);
             }
@@ -7676,7 +7666,7 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
                 MarkerUtils.INSTANCE.removeMarker(gameInstallPath, Marker.STEAM_DRM_PATCHED);
                 MarkerUtils.INSTANCE.removeMarker(gameInstallPath, Marker.STEAM_DRM_UNPACK_CHECKED);
 
-                SteamUtils.restoreOriginalExecutable(this, appId);
+                SteamUtils.restoreOriginalExecutable(appId, gameInstallPath, container.getExecutablePath());
 
                 boolean bionicRuntimeOk = com.winlator.cmod.feature.stores.steam.wnsteam
                         .WnSteamAssetsInstaller.INSTANCE.installBionicRuntime(this);
@@ -7715,6 +7705,10 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
                             .installSteampipeBridgeIntoApp(this, gameDir);
                     com.winlator.cmod.feature.stores.steam.utils.SteamUtils
                             .invalidateInstallScan(this, appId, gameDir);
+                    setupSteamSettingsForAllDirs(gameDir, appId, language, isOfflineMode,
+                            useSteamInput, ticketBase64);
+                    SteamUtils.enrichSteamSettings(this, appId,
+                            new File(gameInstallPath, "steam_settings"));
                     Log.d("XServerDisplayActivity",
                             "Bionic Steam: " + steampipeSwapped
                             + " steam_api*.dll(s) replaced with steampipe bridge");
@@ -7779,7 +7773,7 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
                     if (unpackFiles) {
                         SteamUtils.restoreUnpackedExecutable(this, appId);
                     } else {
-                        SteamUtils.restoreOriginalExecutable(this, appId);
+                        SteamUtils.restoreOriginalExecutable(appId, gameInstallPath, container.getExecutablePath());
                     }
 
                     SteamUtils.restoreSteamclientFiles(this, appId);
@@ -8355,8 +8349,10 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
             if (DirectAudioDriver.INSTANCE.shouldExposeMic(this, micRequested)) {
                 envVars.put(DirectAudioDriver.ENV_MIC, "1");
             }
-            Log.d("XServerDisplayActivity", "DirectAudio: micRequested=" + micRequested +
-                    " micExposed=" + envVars.has(DirectAudioDriver.ENV_MIC));
+            if (LogManager.isDebugEnabled()) {
+                LogManager.log(TAG, "DirectAudio: micRequested=" + micRequested +
+                        " micExposed=" + envVars.has(DirectAudioDriver.ENV_MIC));
+            }
         }
 
         // Wine cannot enumerate Android network interfaces; Steam treats that as offline.
@@ -8684,9 +8680,15 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
                         }
                         if (wnSteamUserArgs != null && !wnSteamUserArgs.isEmpty()) {
                             envVars.put("WN_STEAM_USER_ARGS", wnSteamUserArgs);
-                            Log.i("XServerDisplayActivity",
+                            LogManager.logI(TAG,
                                     "Steam Launcher: passing user launch options to LaunchApp: "
                                     + wnSteamUserArgs);
+                        }
+                        if (wnSteamFallbackArgs != null && !wnSteamFallbackArgs.isEmpty()) {
+                            envVars.put("WN_STEAM_FALLBACK_ARGS", wnSteamFallbackArgs);
+                            LogManager.logI(TAG,
+                                    "Steam Launcher: passing user fallback launch options to LaunchApp: "
+                                            + wnSteamFallbackArgs);
                         }
                         if (wnSteamDirectExeOverride) {
                             envVars.put("WN_STEAM_DIRECT_EXE", "1");
@@ -11346,12 +11348,14 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
                 wnSteamDirectExeOverride = false;
                 planWWrapperArgsResolved = false;
                 wnSteamLaunchOption = -1;
-                wnSteamUserArgs = "";
-                String steamExtraArgs = appendSteamJoinConnect(
-                        com.winlator.cmod.feature.stores.steam.utils.SteamLaunchOptions
-                                .gameArgs(shortcut.getSettingExtra("execArgs", container.getExecArgs())));
-                wnSteamUserArgs = (steamExtraArgs != null) ? steamExtraArgs.trim() : "";
-                steamExtraArgs = (steamExtraArgs != null && !steamExtraArgs.isEmpty()) ? " " + steamExtraArgs : "";
+                // [PR 600] pszUserArgs carries only the session join string. Custom args travel through localconfig
+                // LaunchOptions, and the entry's own args come from the launch option index.
+                wnSteamUserArgs = appendSteamJoinConnect("").trim();
+                // [PR 600] The CreateProcess fallback has no Steam to add anything, so it gets the full set.
+                wnSteamFallbackArgs = steamCombinedGameArgs().trim();
+
+                String launcherExtraArgs = steamCombinedGameArgs();
+                String steamExtraArgs = (!launcherExtraArgs.isEmpty()) ? " " + launcherExtraArgs : "";
 
                 boolean useColdClient = parseBoolean(getShortcutSetting("useColdClient", container.isUseColdClient() ? "1" : "0"));
                 boolean launchBionicSteam = isBionicSteamEnabledForShortcut();
@@ -11406,17 +11410,31 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
                             : onDiskDirName;
                     String relativeExe = resolveRelativeGameExe(appId, gameInstPath);
                     // If the resolved exe isn't Steam's configured launch entry the user overrode it; tell the launcher to skip LaunchApp and start the selected exe directly.
-                    wnSteamDirectExeOverride = isUserOverriddenSteamExe(appId, relativeExe);
-                    wnSteamLaunchOption = com.winlator.cmod.feature.stores.steam.utils
-                            .SteamUtils.steamLaunchOptionFor(appId, relativeExe);
+                    boolean exeOverridden = isUserOverriddenSteamExe(appId, relativeExe);
+                    String pickedExe = shortcut.getExtra("launch_option_exe");
+                    String pickedArgs = shortcut.getExtra("launch_option_args");
+                    int entryIndex = -1;
+                    if (pickedExe != null && !pickedExe.isEmpty()) {
+                        entryIndex = SteamUtils.steamLaunchOptionFor(appId, pickedExe, pickedArgs, true);
+                    }
+                    if (entryIndex < 0) {
+                        entryIndex = SteamUtils.steamLaunchOptionFor(appId, relativeExe, null, true);
+                    }
+                    // [PR 600] Not a known entry: keep the old non-strict fallback (ignored when direct-exe is on).
+                    wnSteamLaunchOption = entryIndex >= 0
+                            ? entryIndex
+                            : SteamUtils.steamLaunchOptionFor(appId, relativeExe);
+                    String pickedArgsTrim = pickedArgs != null ? pickedArgs.trim() : "";
+                    boolean pickWithArgs = pickedExe != null && !pickedExe.isEmpty() && !pickedArgsTrim.isEmpty();
+                    wnSteamDirectExeOverride = entryIndex < 0 && (exeOverridden || pickWithArgs);
                     String launcherExe = XServerDisplayUtils.preferLauncherExe(relativeExe, gameInstPath);
                     if (!launcherExe.equals(relativeExe)) {
-                        Log.i("XServerDisplayActivity",
+                        LogManager.logI(TAG,
                                 "Steam Launcher: watch exe '" + relativeExe + "' -> launcher '"
                                 + launcherExe + "' (Steam spawns the launcher; the arch exe is its child)");
                         relativeExe = launcherExe;
                     }
-                    Log.i("XServerDisplayActivity",
+                    LogManager.logI(TAG,
                             "Steam Launcher: launch option for appId=" + appId + " exe='"
                             + relativeExe + "' -> " + wnSteamLaunchOption);
 
@@ -11609,6 +11627,23 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
         }
     }
 
+    private String selectedEntryArgs() {
+        if (shortcut == null || shortcut.getExtra("launch_option_exe").isEmpty()) return "";
+        return shortcut.getExtra("launch_option_args");
+    }
+
+    private String effectiveExecArgs() {
+        return shortcut != null
+                ? shortcut.getSettingExtra("execArgs", container.getExecArgs())
+                : container.getExecArgs();
+    }
+
+    /** Picked entry args + custom args + join connect, for paths where Steam does not add the entry args itself. */
+    private String steamCombinedGameArgs() {
+        return appendSteamJoinConnect(SteamLaunchOptions.gameArgs(
+                SteamLaunchOptions.combineSteamLaunchArgs(selectedEntryArgs(), effectiveExecArgs())));
+    }
+
     private String getExecutable() {
         String filename = "";
         if (shortcut != null) {
@@ -11761,8 +11796,7 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
             exeRunDir = exePath.substring(0, lastSep);
         }
 
-        String perGameExecArgs = shortcut != null ? shortcut.getSettingExtra("execArgs", container.getExecArgs()) : container.getExecArgs();
-        String exeCommandLine = appendSteamJoinConnect(com.winlator.cmod.feature.stores.steam.utils.SteamLaunchOptions.gameArgs(perGameExecArgs));
+        String exeCommandLine = steamCombinedGameArgs();
 
         String iniContent = buildColdClientIni(appId, exePath, exeRunDir, exeCommandLine, runtimePatcher);
 
@@ -11846,8 +11880,7 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
             }
         }
 
-        String perGameExecArgs = shortcut != null ? shortcut.getSettingExtra("execArgs", container.getExecArgs()) : container.getExecArgs();
-        String exeCommandLine = appendSteamJoinConnect(com.winlator.cmod.feature.stores.steam.utils.SteamLaunchOptions.gameArgs(perGameExecArgs));
+        String exeCommandLine = steamCombinedGameArgs();
 
         String iniContent = buildColdClientIni(appId, exePath, exeRunDir, exeCommandLine, runtimePatcher);
 
@@ -12397,6 +12430,7 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
 
         if (hasSteamDll) {
             SteamUtils.writeCompleteSettingsDir(dir, appId, language, isOffline, useSteamInput, ticketBase64);
+            WorkshopModsGenerator.INSTANCE.generate(this, appId, new File(dir, "steam_settings"));
         }
 
         for (File file : files) {
@@ -13591,6 +13625,8 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
                 }
             }
 
+            WorkshopModsGenerator.INSTANCE.syncToSteamLibrary(this, appId, steamappsDir);
+
             ensureSteamLibraryFoldersConfig(steamDir, steamappsDir);
 
             File steamworksAcf = new File(steamappsDir, "appmanifest_228980.acf");
@@ -13612,7 +13648,15 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
             long steamIdLong = com.winlator.cmod.feature.stores.steam.utils.PrefManager.INSTANCE.getSteamUserSteamId64();
             String steamId64 = steamIdLong > 0 ? String.valueOf(steamIdLong) : "76561198000000000";
             int steamAccountId = com.winlator.cmod.feature.stores.steam.utils.PrefManager.INSTANCE.getSteamUserAccountId();
-            String steamUserDataId = steamAccountId > 0 ? String.valueOf(steamAccountId) : steamId64;
+            // [PR 600] Steam's userdata folder is the 32-bit account id; derive it from steamId64 when the pref is unset.
+            String steamUserDataId;
+            if (steamAccountId > 0) {
+                steamUserDataId = String.valueOf(steamAccountId);
+            } else if (steamIdLong > 0) {
+                steamUserDataId = String.valueOf(steamIdLong & 0xFFFFFFFFL);
+            } else {
+                steamUserDataId = steamId64;
+            }
 
             // Stamp-cache the registry/userdata/local-config edits so warm launches skip the per-launch file-copy / VDF-parse work. Stamp key appId|userDataId — change either and it re-runs.
             File steamEnvStamp = new File(winePrefix,
@@ -13621,6 +13665,8 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
             String existingStamp = steamEnvStamp.exists()
                     ? FileUtils.readString(steamEnvStamp).trim() : "";
             boolean steamEnvWarm = expectedStamp.equals(existingStamp);
+            SteamUtils.updateOrModifyLocalConfig(imageFs, container, String.valueOf(appId),
+                    steamUserDataId, effectiveExecArgs());
 
             if (!steamEnvWarm) {
                 try {
@@ -13632,7 +13678,6 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
 
                 skipFirstTimeSteamSetup(winePrefix);
                 reconcileSteamUserdata(steamDir, steamUserDataId, steamId64);
-                SteamUtils.updateOrModifyLocalConfig(imageFs, container, String.valueOf(appId), steamUserDataId);
                 setupLightweightSteamConfig(steamDir, steamUserDataId);
 
                 try {
@@ -14080,8 +14125,15 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
         if (directAudioAvailable != null) return directAudioAvailable;
         String wineIdentifier =
                 wineInfo != null ? wineInfo.identifier() : container.getWineVersion();
-        directAudioAvailable = DirectAudioDriver.INSTANCE.install(this, imageFs, wineIdentifier);
-        Log.d("XServerDisplayActivity", "DirectAudio install for wine '" + wineIdentifier
+        LogManager.log(TAG, "DirectAudio: install start, wine='" + wineIdentifier + "'");
+        try {
+            directAudioAvailable = DirectAudioDriver.INSTANCE.install(this, imageFs, wineIdentifier);
+        } catch (Throwable t) {
+            LogManager.logE(TAG,
+                    "DirectAudio: install threw for '" + wineIdentifier + "' — onCreate dies here", t);
+            directAudioAvailable = false;
+        }
+        LogManager.log(TAG, "DirectAudio install for wine '" + wineIdentifier
                 + "' available=" + directAudioAvailable);
         return directAudioAvailable;
     }
@@ -14094,7 +14146,7 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
         try {
             DirectAudioHost.stage(this, LinuxRuntime.rootDir(this));
         } catch (IOException e) {
-            Log.w("XServerDisplayActivity", "DirectAudio could not be staged for the Linux session", e);
+            LogManager.logW(TAG, "DirectAudio could not be staged for the Linux session", e);
             runOnUiThread(() -> android.widget.Toast.makeText(
                     this, R.string.directaudio_unavailable, android.widget.Toast.LENGTH_LONG).show());
             return;
@@ -14108,13 +14160,26 @@ public class XServerDisplayActivity extends FixedFontScaleAppCompatActivity
         if (micExposed) guest.add(DirectAudioDriver.ENV_MIC + "=1");
         environment.addComponent(
                 new DirectAudioHost(socket, micExposed));
+
+        // pathLen is not paranoia: nativeStart in wn_aaudio_host.c returns JNI_FALSE when the path
+        // is ≥ sizeof(sun_path) (108 bytes), and rootPath + SOCKET_PATH is app-relative — long 
+        // container names can trip it. The host then never listens, while the guest still gets WN_DIRECTAUDIO=1.
+        LogManager.log(TAG,
+                "DirectAudio: host socket=" + socket.getPath()
+                        + "\n pathLen=" + socket.getPath().length()
+                        + "\n mic=" + micExposed);
     }
 
     private void resolveAudioDriver() {
         // A Linux session stages its own build of the driver, see setupLinuxSession().
-        if (gamescopeMode || !DirectAudioDriver.INSTANCE.isSelected(audioDriver)) return;
+        if (gamescopeMode || !DirectAudioDriver.INSTANCE.isSelected(audioDriver)) {
+            LogManager.log(TAG, "DirectAudio: gamescopeMode: " + gamescopeMode + "\n"
+                    + "isSelected: " + DirectAudioDriver.INSTANCE.isSelected(audioDriver) + "\n"
+                    + "resolveAudioDriver first return.");
+            return;
+        }
         if (ensureDirectAudioInstalled()) return;
-        Log.w("XServerDisplayActivity", "DirectAudio is unavailable for this container; falling back to "
+        LogManager.logW(TAG, "DirectAudio is unavailable for this container; falling back to "
                 + Container.DEFAULT_AUDIO_DRIVER + " so mmdevapi keeps a loadable backend");
         audioDriver = Container.DEFAULT_AUDIO_DRIVER;
         runOnUiThread(() -> android.widget.Toast.makeText(
