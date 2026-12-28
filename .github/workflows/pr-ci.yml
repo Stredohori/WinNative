@@ -169,7 +169,7 @@ jobs:
         path: artifacts/${{ matrix.flavor.artifactName }}/*.apk
         retention-days: 7
         if-no-files-found: error
-        # APK contents are already compressed; deflating ~560MB again wastes CPU.
+        # APK content are already compressed; deflating ~560MB again wastes CPU.
         compression-level: 0
 
   cleanup-caches:
